@@ -9,6 +9,7 @@ const http = require('http');
 const socketIO = require('socket.io');
 const path = require('path');
 require('dotenv').config();
+const fs = require('fs');
 
 const app = express();
 const server = http.createServer(app);
@@ -31,6 +32,292 @@ const upload = multer({
   storage: storage,
   limits: { fileSize: 50 * 1024 * 1024 } // 50MB limit
 });
+
+// ==================== DATE/DATETIME HANDLING ====================
+
+// Smart date parser - handles multiple formats
+function parseDate(value) {
+  if (!value || value === null || value === undefined) return null;
+  
+  const str = String(value).trim();
+  
+  // Reject obviously invalid dates
+  if (str === '' || 
+      str === '0' || 
+      str === '0000-00-00' || 
+      str === '00/00/0000' ||
+      str === '0000-00-00 00:00:00') {
+    return null;
+  }
+  
+  // If already a Date object
+  if (value instanceof Date) {
+    return value.toISOString().split('T')[0]; // YYYY-MM-DD
+  }
+  
+  // If it's a number (Excel serial date)
+  if (typeof value === 'number') {
+    // Excel dates are days since 1900-01-01 (with leap year bug)
+    // Valid range: 1 (1900-01-01) to 50000 (2036)
+    if (value < 1 || value > 50000) {
+      return null; // Not a valid Excel date
+    }
+    
+    const excelEpoch = new Date(1899, 11, 30); // December 30, 1899
+    const date = new Date(excelEpoch.getTime() + value * 86400000);
+    
+    // Validate the resulting date
+    if (isNaN(date.getTime())) {
+      return null;
+    }
+    
+    return date.toISOString().split('T')[0];
+  }
+  
+  if (!str) return null;
+  
+  // Try to parse various date formats
+  // MM/DD/YYYY or M/D/YYYY
+  const usDate = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (usDate) {
+    const month = parseInt(usDate[1]);
+    const day = parseInt(usDate[2]);
+    const year = parseInt(usDate[3]);
+    
+    // Validate ranges
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1900 && year <= 2100) {
+      const date = new Date(year, month - 1, day);
+      // Double-check the date is valid (e.g., not Feb 31)
+      if (date.getMonth() === month - 1 && date.getDate() === day) {
+        return date.toISOString().split('T')[0];
+      }
+    }
+  }
+  
+  // YYYY-MM-DD format (ISO)
+  const isoDate = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoDate) {
+    const year = parseInt(isoDate[1]);
+    const month = parseInt(isoDate[2]);
+    const day = parseInt(isoDate[3]);
+    
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1900 && year <= 2100) {
+      const date = new Date(year, month - 1, day);
+      if (date.getMonth() === month - 1 && date.getDate() === day) {
+        return date.toISOString().split('T')[0];
+      }
+    }
+  }
+  
+  // DD-MM-YYYY format (European)
+  const eurDate = str.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+  if (eurDate) {
+    const day = parseInt(eurDate[1]);
+    const month = parseInt(eurDate[2]);
+    const year = parseInt(eurDate[3]);
+    
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1900 && year <= 2100) {
+      const date = new Date(year, month - 1, day);
+      if (date.getMonth() === month - 1 && date.getDate() === day) {
+        return date.toISOString().split('T')[0];
+      }
+    }
+  }
+  
+  // Try JavaScript Date parser as fallback
+  try {
+    const date = new Date(str);
+    if (!isNaN(date.getTime()) && date.getFullYear() >= 1900 && date.getFullYear() <= 2100) {
+      return date.toISOString().split('T')[0];
+    }
+  } catch (e) {
+    // Ignore parsing errors
+  }
+  
+  return null; // Could not parse as date
+}
+
+// Smart datetime parser
+function parseDateTime(value) {
+  if (!value || value === null || value === undefined) return null;
+  
+  // If already a Date object
+  if (value instanceof Date) {
+    return value.toISOString().slice(0, 19).replace('T', ' ');
+  }
+  
+  // If it's a number (Excel serial datetime)
+  if (typeof value === 'number') {
+    const excelEpoch = new Date(1899, 11, 30);
+    const date = new Date(excelEpoch.getTime() + value * 86400000);
+    return date.toISOString().slice(0, 19).replace('T', ' ');
+  }
+  
+  const str = String(value).trim();
+  if (!str) return null;
+  
+  // Try JavaScript Date parser
+  try {
+    const date = new Date(str);
+    if (!isNaN(date.getTime())) {
+      return date.toISOString().slice(0, 19).replace('T', ' ');
+    }
+  } catch (e) {
+    // Ignore
+  }
+  
+  return str; // Return as-is if can't parse
+}
+
+// Detect if a column contains dates
+function isDateColumn(columnName, sampleValues) {
+  const name = columnName.toLowerCase();
+  
+  // First, exclude obvious non-date columns even if they contain "date" in name
+  const excludeKeywords = [
+    'amount', 'paid', 'total', 'balance', 'price', 'cost', 'fee', 'charge', 'salary',
+    'sum', 'value', 'rate', 'percent', 'quantity', 'count', 'number', 'id',
+    'his_', 'her_', 'their_', 'my_', 'your_'  // Possessive prefixes are usually not dates
+  ];
+  
+  if (excludeKeywords.some(keyword => name.includes(keyword))) {
+    return false;
+  }
+  
+  // Specific date column patterns (must be exact matches or clear date fields)
+  const strictDateKeywords = [
+    'date', 'dateofbirth', 'dob', 'birthdate', 'birthday',
+    'datecreated', 'createdate', 'datemodified', 'modifieddate', 'updatedate',
+    'startdate', 'enddate', 'expiredate', 'expirydate',
+    'hiredate', 'terminationdate', 'timestamp',
+    'created_at', 'updated_at', 'deleted_at'
+  ];
+  
+  // Check if column name is specifically a date field
+  const hasDateKeyword = strictDateKeywords.some(keyword => {
+    // Exact match or starts/ends with keyword
+    return name === keyword || 
+           name.startsWith(keyword) || 
+           name.endsWith(keyword) ||
+           name.includes('_' + keyword) ||
+           name.includes(keyword + '_');
+  });
+  
+  if (!hasDateKeyword) {
+    // If name doesn't suggest date, check the actual values very strictly
+    let potentialDateCount = 0;
+    const samplesToCheck = Math.min(sampleValues.length, 20);
+    
+    for (let i = 0; i < samplesToCheck; i++) {
+      const val = sampleValues[i];
+      if (!val || val === null || val === undefined) continue;
+      
+      // Check if value looks like a date
+      if (typeof val === 'number') {
+        // Excel serial dates are typically between 1 (1900-01-01) and 50000 (2036)
+        // Must have fractional part or be in valid range for dates
+        if (val >= 1 && val <= 50000 && val < 100000) {
+          potentialDateCount++;
+        }
+      } else {
+        const str = String(val).trim();
+        // Valid date patterns only
+        if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(str) ||     // MM/DD/YYYY or DD-MM-YYYY
+            /^\d{4}-\d{1,2}-\d{1,2}/.test(str)) {                   // YYYY-MM-DD
+          // Exclude obvious invalid dates
+          if (!str.includes('0000-00-00') && !str.includes('00/00/')) {
+            potentialDateCount++;
+          }
+        }
+      }
+    }
+    
+    // Need at least 80% of samples to look like dates (stricter)
+    return samplesToCheck > 0 && (potentialDateCount / samplesToCheck) >= 0.8;
+  }
+  
+  // If name suggests date, verify with sample values
+  let validDateCount = 0;
+  let invalidCount = 0;
+  const samplesToCheck = Math.min(sampleValues.length, 10);
+  
+  for (let i = 0; i < samplesToCheck; i++) {
+    const val = sampleValues[i];
+    if (!val || val === null || val === undefined) continue;
+    
+    const str = String(val).trim();
+    
+    // Check for obviously invalid dates that should disqualify this column
+    if (str === '0000-00-00' || str === '00/00/0000' || str === '0') {
+      invalidCount++;
+      continue;
+    }
+    
+    // Check if it's a valid date format
+    if (typeof val === 'number' && val >= 1 && val <= 50000) {
+      validDateCount++;
+    } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(str) || 
+               /^\d{4}-\d{1,2}-\d{1,2}/.test(str)) {
+      validDateCount++;
+    }
+  }
+  
+  // If too many invalid dates, it's not a date column
+  if (invalidCount > samplesToCheck * 0.5) {
+    return false;
+  }
+  
+  // Need at least 50% valid dates to consider it a date column
+  return validDateCount >= samplesToCheck * 0.5;
+}
+
+// Analyze columns and detect data types
+function analyzeColumns(data) {
+  if (!data || data.length === 0) return {};
+  
+  const columns = Object.keys(data[0]);
+  const analysis = {};
+  
+  columns.forEach(col => {
+    const sampleValues = data.slice(0, 20).map(row => row[col]).filter(v => v !== null && v !== undefined && v !== '');
+    
+    const isDate = isDateColumn(col, sampleValues);
+    
+    // Check if column contains numeric values (for proper NULL handling)
+    let isNumeric = false;
+    if (!isDate && sampleValues.length > 0) {
+      const numericCount = sampleValues.filter(v => {
+        const num = parseFloat(v);
+        return !isNaN(num) && isFinite(num);
+      }).length;
+      
+      // If >80% of values are numeric, treat as numeric column
+      isNumeric = (numericCount / sampleValues.length) >= 0.8;
+    }
+    
+    analysis[col] = {
+      isDate: isDate,
+      isNumeric: isNumeric,
+      sampleValue: sampleValues[0]
+    };
+  });
+  
+  return analysis;
+}
+
+function formatDuration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  
+  if (hours > 0) {
+    return `${hours}h ${minutes % 60}m ${seconds % 60}s`;
+  } else if (minutes > 0) {
+    return `${minutes}m ${seconds % 60}s`;
+  } else {
+    return `${seconds}s`;
+  }
+}
 
 // ==================== DATABASE CONNECTION HANDLERS ====================
 
@@ -284,6 +571,7 @@ async function getMySQLSchema(config, tableName) {
 // ==================== TABLE MIGRATION ====================
 
 async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, socketId) {
+  const startTime = Date.now();
   let mssqlPool, mysqlConn;
   const emitProgress = (data) => {
     if (socketId) {
@@ -397,8 +685,8 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
       };
     }
     
-    // Insert data in batches
-    const batchSize = 100;
+    // Insert data in batches (optimized for large datasets)
+    const batchSize = 5000;
     let totalInserted = 0;
     const columnNames = columns.map(c => c.COLUMN_NAME);
     
@@ -437,11 +725,20 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
     }
     
     emitProgress({ status: 'completed', message: 'Migration completed', progress: 100 });
+
+    const endTime = Date.now();
+    const duration = endTime - startTime;
+    const durationStr = formatDuration(duration);
+    
+    console.log(`⏱️  Migration completed in ${durationStr}`);
+      
     
     return {
       success: true,
       message: 'Migration completed successfully',
       rowsMigrated: totalInserted,
+      duration: duration,
+      durationStr: durationStr,
       totalRows: rows.length
     };
     
@@ -460,6 +757,7 @@ async function migrateTableMSSQLToMySQL(mssqlConfig, mysqlConfig, tableName, soc
 // Similar function for MySQL to MSSQL (reversed logic)
 async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, socketId) {
   let mysqlConn, mssqlPool;
+  const startTime = Date.now();
   const emitProgress = (data) => {
     if (socketId) {
       io.to(socketId).emit('migration-progress', { table: tableName, ...data });
@@ -550,8 +848,8 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
       };
     }
     
-    // Insert data in batches
-    const batchSize = 100;
+    // Insert data in batches (optimized for large datasets)
+    const batchSize = 5000;
     let totalInserted = 0;
     const columnNames = columns.map(c => c.Field);
     
@@ -596,11 +894,19 @@ async function migrateTableMySQLToMSSQL(mysqlConfig, mssqlConfig, tableName, soc
     }
     
     emitProgress({ status: 'completed', message: 'Migration completed', progress: 100 });
+
+    const endTime = Date.now();
+    const duration = endTime - startTime;
+    const durationStr = formatDuration(duration);
+    
+    console.log(`⏱️  Migration completed in ${durationStr}`);
     
     return {
       success: true,
       message: 'Migration completed successfully',
       rowsMigrated: totalInserted,
+      duration: duration,
+      durationStr: durationStr,
       totalRows: rows.length
     };
     
@@ -843,7 +1149,7 @@ app.post('/api/import-file', upload.single('file'), async (req, res) => {
 // Import data directly (already parsed from frontend)
 app.post('/api/import-data', async (req, res) => {
   try {
-    const { targetDb, targetTable, dbConfig, data } = req.body;
+    const { targetDb, targetTable, dbConfig, data, fileName, useBulkLoad } = req.body;
     
     if (!targetTable) {
       return res.status(400).json({ success: false, message: 'Target table name is required' });
@@ -855,7 +1161,125 @@ app.post('/api/import-data', async (req, res) => {
     
     const columns = Object.keys(data[0]);
     let rowsImported = 0;
+    let rowsSkipped = 0;
+    let rowsErrored = 0;
+    const errors = [];
     
+    // Analyze columns to detect date fields
+    const columnAnalysis = analyzeColumns(data);
+    
+    console.log(`\n🔍 Column Analysis for ${targetTable}:`);
+    Object.keys(columnAnalysis).forEach(col => {
+      if (columnAnalysis[col].isDate) {
+        console.log(`  📅 ${col} - detected as DATE field`);
+      }
+    });
+    
+    // Check if we should use LOAD DATA INFILE for large CSV imports
+    if (targetDb === 'mysql' && useBulkLoad && fileName && fileName.endsWith('.csv') && data.length > 10000) {
+      console.log(`⚡ Using LOAD DATA INFILE for fast import (${data.length.toLocaleString()} rows)`);
+      
+      let connection;
+      try {
+        connection = await mysql.createConnection({
+          host: dbConfig.host,
+          port: parseInt(dbConfig.port) || 3306,
+          user: dbConfig.user,
+          password: dbConfig.password,
+          database: dbConfig.database,
+          infileStreamFactory: true  // Enable LOAD DATA LOCAL INFILE (correct option)
+        });
+        
+        // Create table if doesn't exist
+        const [tableExists] = await connection.query(
+          `SELECT COUNT(*) as count FROM information_schema.tables 
+           WHERE table_schema = ? AND table_name = ?`,
+          [dbConfig.database, targetTable]
+        );
+        
+        if (tableExists[0].count === 0) {
+          const columnDefs = columns.map(col => {
+            if (columnAnalysis[col].isDate) return `\`${col}\` DATE`;
+            return `\`${col}\` VARCHAR(255)`;
+          }).join(', ');
+          
+          const createTableSQL = `CREATE TABLE \`${targetTable}\` (${columnDefs})`;
+          await connection.query(createTableSQL);
+          console.log(`✅ Created table: ${targetTable}`);
+        }
+        
+        // Convert data back to CSV format
+        const csvHeader = columns.join(',');
+        const csvRows = data.map(row => {
+          return columns.map(col => {
+            let val = row[col];
+            if (val === undefined || val === null || val === '') return '';
+            if (columnAnalysis[col].isDate) val = parseDate(val);
+            return `"${String(val).replace(/"/g, '""')}"`;
+          }).join(',');
+        });
+        const csvContent = csvHeader + '\n' + csvRows.join('\n');
+        
+        // Write to temporary file
+        const fs = require('fs');
+        const path = require('path');
+        const os = require('os');
+        
+        // Use OS temp directory (works on Windows, Linux, Mac)
+        const tempDir = os.tmpdir();
+        const tempFile = path.join(tempDir, `import_${Date.now()}.csv`);
+        
+        console.log(`  📝 Writing temp file to: ${tempFile}`);
+        fs.writeFileSync(tempFile, csvContent);
+        
+        // Use LOAD DATA LOCAL INFILE with proper path escaping
+        const escapedPath = tempFile.replace(/\\/g, '/'); // Convert Windows backslashes
+        const loadQuery = `
+          LOAD DATA LOCAL INFILE '${escapedPath}'
+          INTO TABLE \`${targetTable}\`
+          FIELDS TERMINATED BY ','
+          ENCLOSED BY '"'
+          LINES TERMINATED BY '\\n'
+          IGNORE 1 ROWS
+          (${columns.map(c => `\`${c}\``).join(',')})
+        `;
+        
+        console.log(`  ⚡ Executing LOAD DATA INFILE...`);
+        await connection.query(loadQuery);
+        
+        // Clean up temp file
+        try {
+          fs.unlinkSync(tempFile);
+          console.log(`  🗑️  Cleaned up temp file`);
+        } catch (e) {
+          console.warn(`  ⚠️  Could not delete temp file: ${e.message}`);
+        }
+        
+        rowsImported = data.length;
+        
+        console.log(`\n📊 LOAD DATA Summary for ${targetTable}:`);
+        console.log(`  ✅ Imported: ${rowsImported.toLocaleString()} rows in seconds!`);
+        
+        return res.json({
+          success: true,
+          message: 'Data imported successfully using LOAD DATA INFILE',
+          rowsImported,
+          rowsSkipped: 0,
+          rowsErrored: 0,
+          totalRows: data.length,
+          method: 'LOAD_DATA_INFILE'
+        });
+        
+      } catch (error) {
+        console.error('LOAD DATA INFILE error:', error);
+        console.log('⚠️ Falling back to standard insert method...');
+        // Fall through to standard method
+      } finally {
+        if (connection) await connection.end();
+      }
+    }
+    
+    // Standard import method (fallback or for MSSQL)
     // Import based on target database type
     if (targetDb === 'mysql') {
       let connection;
@@ -876,28 +1300,74 @@ app.post('/api/import-data', async (req, res) => {
         );
         
         if (tableExists[0].count === 0) {
-          // Create table with VARCHAR columns for simplicity
-          const columnDefs = columns.map(col => `\`${col}\` VARCHAR(255)`).join(', ');
+          // Create table with appropriate data types
+          const columnDefs = columns.map(col => {
+            if (columnAnalysis[col].isDate) {
+              return `\`${col}\` DATE`;
+            } else if (columnAnalysis[col].isNumeric) {
+              return `\`${col}\` DECIMAL(20,4)`;  // Supports large numbers and decimals
+            }
+            return `\`${col}\` VARCHAR(255)`;
+          }).join(', ');
+          
           const createTableSQL = `CREATE TABLE \`${targetTable}\` (${columnDefs})`;
           await connection.query(createTableSQL);
+          console.log(`✅ Created table: ${targetTable}`);
         }
         
-        // Insert data in batches
-        const batchSize = 100;
+        // Insert data in batches (optimized for large datasets)
+        const batchSize = 5000;
         for (let i = 0; i < data.length; i += batchSize) {
           const batch = data.slice(i, i + batchSize);
           
           for (const row of batch) {
-            const values = columns.map(col => row[col] === undefined || row[col] === null ? null : String(row[col]));
-            const placeholders = values.map(() => '?').join(',');
-            const insertQuery = `INSERT INTO \`${targetTable}\` (${columns.map(c => `\`${c}\``).join(',')}) VALUES (${placeholders})`;
-            
             try {
+              const values = columns.map(col => {
+                const val = row[col];
+                
+                // Handle null/undefined/empty values - return actual null
+                if (val === undefined || val === null || val === '' || val === 'NULL' || val === 'null') {
+                  return null;
+                }
+                
+                // Parse dates for date columns
+                if (columnAnalysis[col].isDate) {
+                  const parsedDate = parseDate(val);
+                  // If date parsing fails, use NULL
+                  if (parsedDate === null) {
+                    console.warn(`  ⚠️  Could not parse date value '${val}' in column '${col}', using NULL`);
+                  }
+                  return parsedDate;
+                }
+                
+                // Handle numeric columns
+                if (columnAnalysis[col].isNumeric) {
+                  const num = parseFloat(val);
+                  // Return null if not a valid number
+                  if (isNaN(num) || !isFinite(num)) {
+                    return null;
+                  }
+                  return num;
+                }
+                
+                // For string columns, convert to string
+                return String(val);
+              });
+              
+              const placeholders = values.map(() => '?').join(',');
+              const insertQuery = `INSERT INTO \`${targetTable}\` (${columns.map(c => `\`${c}\``).join(',')}) VALUES (${placeholders})`;
+              
               await connection.execute(insertQuery, values);
               rowsImported++;
             } catch (err) {
-              if (err.code !== 'ER_DUP_ENTRY') {
-                console.error('Import error:', err.message);
+              if (err.code === 'ER_DUP_ENTRY') {
+                rowsSkipped++;
+              } else {
+                rowsErrored++;
+                if (errors.length < 5) { // Store first 5 errors
+                  errors.push(`Row ${i + (batch.indexOf(row)) + 1}: ${err.message}`);
+                }
+                console.error(`Import error at row ${i + (batch.indexOf(row)) + 1}:`, err.message);
               }
             }
           }
@@ -935,34 +1405,83 @@ app.post('/api/import-data', async (req, res) => {
           `);
         
         if (tableExistsResult.recordset[0].count === 0) {
-          // Create table with NVARCHAR columns
-          const columnDefs = columns.map(col => `[${col}] NVARCHAR(255)`).join(', ');
+          // Create table with appropriate data types
+          const columnDefs = columns.map(col => {
+            if (columnAnalysis[col].isDate) {
+              return `[${col}] DATE`;
+            } else if (columnAnalysis[col].isNumeric) {
+              return `[${col}] DECIMAL(20,4)`;
+            }
+            return `[${col}] NVARCHAR(255)`;
+          }).join(', ');
+          
           const createTableSQL = `CREATE TABLE [${targetTable}] (${columnDefs})`;
           await pool.request().query(createTableSQL);
+          console.log(`✅ Created table: ${targetTable}`);
         }
         
-        // Insert data in batches
-        const batchSize = 100;
+        // Insert data in batches (optimized for large datasets)
+        const batchSize = 5000;
         for (let i = 0; i < data.length; i += batchSize) {
           const batch = data.slice(i, i + batchSize);
           
           for (const row of batch) {
-            const request = pool.request();
-            const values = columns.map(col => row[col] === undefined || row[col] === null ? null : String(row[col]));
-            
-            values.forEach((val, idx) => {
-              request.input(`p${idx}`, sql.NVarChar, val);
-            });
-            
-            const params = values.map((_, idx) => `@p${idx}`).join(',');
-            const insertQuery = `INSERT INTO [${targetTable}] (${columns.map(c => `[${c}]`).join(',')}) VALUES (${params})`;
-            
             try {
+              const request = pool.request();
+              const values = columns.map(col => {
+                const val = row[col];
+                
+                // Handle null/undefined/empty values
+                if (val === undefined || val === null || val === '' || val === 'NULL' || val === 'null') {
+                  return null;
+                }
+                
+                // Parse dates for date columns
+                if (columnAnalysis[col].isDate) {
+                  const parsedDate = parseDate(val);
+                  // If date parsing fails, use NULL
+                  if (parsedDate === null) {
+                    console.warn(`  ⚠️  Could not parse date value '${val}' in column '${col}', using NULL`);
+                  }
+                  return parsedDate;
+                }
+                
+                // Handle numeric columns
+                if (columnAnalysis[col].isNumeric) {
+                  const num = parseFloat(val);
+                  if (isNaN(num) || !isFinite(num)) {
+                    return null;
+                  }
+                  return num;
+                }
+                
+                return String(val);
+              });
+              
+              values.forEach((val, idx) => {
+                if (columnAnalysis[columns[idx]].isDate) {
+                  request.input(`p${idx}`, sql.Date, val);
+                } else if (columnAnalysis[columns[idx]].isNumeric) {
+                  request.input(`p${idx}`, sql.Decimal(20, 4), val);
+                } else {
+                  request.input(`p${idx}`, sql.NVarChar, val);
+                }
+              });
+              
+              const params = values.map((_, idx) => `@p${idx}`).join(',');
+              const insertQuery = `INSERT INTO [${targetTable}] (${columns.map(c => `[${c}]`).join(',')}) VALUES (${params})`;
+              
               await request.query(insertQuery);
               rowsImported++;
             } catch (err) {
-              if (!err.message.includes('duplicate key')) {
-                console.error('Import error:', err.message);
+              if (err.message.includes('duplicate key') || err.message.includes('UNIQUE KEY')) {
+                rowsSkipped++;
+              } else {
+                rowsErrored++;
+                if (errors.length < 5) {
+                  errors.push(`Row ${i + (batch.indexOf(row)) + 1}: ${err.message}`);
+                }
+                console.error(`Import error at row ${i + (batch.indexOf(row)) + 1}:`, err.message);
               }
             }
           }
@@ -973,11 +1492,20 @@ app.post('/api/import-data', async (req, res) => {
       }
     }
     
+    console.log(`\n📊 Import Summary for ${targetTable}:`);
+    console.log(`  ✅ Imported: ${rowsImported}`);
+    console.log(`  ⏭️  Skipped (duplicates): ${rowsSkipped}`);
+    console.log(`  ❌ Errors: ${rowsErrored}`);
+    console.log(`  📦 Total rows: ${data.length}`);
+    
     res.json({
       success: true,
       message: 'Data imported successfully',
       rowsImported,
-      totalRows: data.length
+      rowsSkipped,
+      rowsErrored,
+      totalRows: data.length,
+      errors: errors.length > 0 ? errors : undefined
     });
     
   } catch (error) {
@@ -997,6 +1525,116 @@ io.on('connection', (socket) => {
 });
 
 // ==================== START SERVER ====================
+
+// Checkpoint file paths
+const MIGRATION_CHECKPOINT_FILE = './migration_checkpoint.json';
+const IMPORT_CHECKPOINT_FILE = './import_checkpoint.json';
+
+// ==================== CHECKPOINT FUNCTIONS ====================
+
+function saveMigrationCheckpoint(data) {
+  try {
+    fs.writeFileSync(MIGRATION_CHECKPOINT_FILE, JSON.stringify(data, null, 2));
+    console.log('💾 Migration checkpoint saved');
+  } catch (error) {
+    console.error('❌ Failed to save checkpoint:', error.message);
+  }
+}
+
+function loadMigrationCheckpoint() {
+  try {
+    if (fs.existsSync(MIGRATION_CHECKPOINT_FILE)) {
+      const data = JSON.parse(fs.readFileSync(MIGRATION_CHECKPOINT_FILE, 'utf8'));
+      console.log('📂 Migration checkpoint loaded');
+      return data;
+    }
+  } catch (error) {
+    console.error('❌ Failed to load checkpoint:', error.message);
+  }
+  return null;
+}
+
+function clearMigrationCheckpoint() {
+  try {
+    if (fs.existsSync(MIGRATION_CHECKPOINT_FILE)) {
+      fs.unlinkSync(MIGRATION_CHECKPOINT_FILE);
+      console.log('🗑️  Migration checkpoint cleared');
+    }
+  } catch (error) {
+    console.error('❌ Failed to clear checkpoint:', error.message);
+  }
+}
+
+function saveImportCheckpoint(data) {
+  try {
+    fs.writeFileSync(IMPORT_CHECKPOINT_FILE, JSON.stringify(data, null, 2));
+    console.log('💾 Import checkpoint saved');
+  } catch (error) {
+    console.error('❌ Failed to save checkpoint:', error.message);
+  }
+}
+
+function loadImportCheckpoint() {
+  try {
+    if (fs.existsSync(IMPORT_CHECKPOINT_FILE)) {
+      const data = JSON.parse(fs.readFileSync(IMPORT_CHECKPOINT_FILE, 'utf8'));
+      console.log('📂 Import checkpoint loaded');
+      return data;
+    }
+  } catch (error) {
+    console.error('❌ Failed to load checkpoint:', error.message);
+  }
+  return null;
+}
+
+function clearImportCheckpoint() {
+  try {
+    if (fs.existsSync(IMPORT_CHECKPOINT_FILE)) {
+      fs.unlinkSync(IMPORT_CHECKPOINT_FILE);
+      console.log('🗑️  Import checkpoint cleared');
+    }
+  } catch (error) {
+    console.error('❌ Failed to clear checkpoint:', error.message);
+  }
+}
+
+// ==================== CHECKPOINT API ENDPOINTS ====================
+
+// Get migration checkpoint
+app.get('/api/migration-checkpoint', (req, res) => {
+  const checkpoint = loadMigrationCheckpoint();
+  res.json({ checkpoint });
+});
+
+// Clear migration checkpoint
+app.post('/api/migration-checkpoint/clear', (req, res) => {
+  clearMigrationCheckpoint();
+  res.json({ success: true, message: 'Checkpoint cleared' });
+});
+
+// Get import checkpoint
+app.get('/api/import-checkpoint', (req, res) => {
+  const checkpoint = loadImportCheckpoint();
+  res.json({ checkpoint });
+});
+
+// Clear import checkpoint
+app.post('/api/import-checkpoint/clear', (req, res) => {
+  clearImportCheckpoint();
+  res.json({ success: true, message: 'Checkpoint cleared' });
+});
+
+// Save migration checkpoint
+app.post('/api/migration-checkpoint/save', (req, res) => {
+  saveMigrationCheckpoint(req.body);
+  res.json({ success: true });
+});
+
+// Save import checkpoint
+app.post('/api/import-checkpoint/save', (req, res) => {
+  saveImportCheckpoint(req.body);
+  res.json({ success: true });
+});
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
